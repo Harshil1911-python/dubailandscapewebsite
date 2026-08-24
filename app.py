@@ -247,9 +247,8 @@ def all_images():
 def send_quote_email(name, phone, email, location, message):
     s = gs()
     sender = (s.get("smtp_sender") or "").strip()
-    app_pass = (s.get("smtp_app_pass") or "").strip()
+    app_pass = (s.get("smtp_app_pass") or "").strip().replace(" ", "")
     receiver = (s.get("smtp_receiver") or "").strip()
-    # Fallback to company email when smtp fields are incomplete
     company_email = (s.get("email") or "").strip()
     if not sender and company_email:
         sender = company_email
@@ -257,19 +256,37 @@ def send_quote_email(name, phone, email, location, message):
         receiver = company_email
     if not sender or not app_pass or not receiver:
         return False, "Email not configured (set SMTP Sender, App Password and Receiver in admin)"
-    body = f"New Quote Request\n\nName: {name}\nPhone: {phone}\nEmail: {email}\nLocation: {location}\n\nMessage:\n{message}"
+    body = (
+        f"New Quote Request\n\n"
+        f"Name: {name}\nPhone: {phone}\nEmail: {email}\n"
+        f"Location: {location}\n\nMessage:\n{message}"
+    )
     msg = MIMEMultipart()
     msg["From"] = sender
     msg["To"] = receiver
     msg["Subject"] = f"Quote Request from {name}"
     msg.attach(MIMEText(body, "plain"))
+    raw = msg.as_string()
+    last_err = None
+    # Try SSL 465 first, then STARTTLS 587 (hosts often block one of the ports)
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
             server.login(sender, app_pass)
-            server.sendmail(sender, receiver, msg.as_string())
+            server.sendmail(sender, receiver, raw)
         return True, "Sent"
     except Exception as e:
-        return False, str(e)
+        last_err = e
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(sender, app_pass)
+            server.sendmail(sender, receiver, raw)
+        return True, "Sent"
+    except Exception as e:
+        last_err = e
+    return False, str(last_err)
 
 def save_quote(name, phone, email, location, message):
     try:
@@ -325,11 +342,16 @@ def api_quote():
     # Always save to database so the form works even when SMTP is blocked/unreachable
     saved = save_quote(name, phone, email, location, message)
     ok, err = send_quote_email(name, phone, email, location, message)
-    if saved:
-        # Prefer success for the user; email is best-effort
-        return jsonify({"ok": True, "email_sent": ok, "email_error": err if not ok else None})
     if ok:
         return jsonify({"ok": True, "email_sent": True})
+    if saved:
+        # Saved but email failed — tell the frontend so status can show the real error
+        return jsonify({
+            "ok": True,
+            "email_sent": False,
+            "email_error": err or "Email failed",
+            "warning": "Saved, but email could not be sent: " + (err or "unknown error")
+        })
     return jsonify({"ok": False, "error": err or "Could not save or send message"}), 500
 
 @app.route("/manifest.json")
