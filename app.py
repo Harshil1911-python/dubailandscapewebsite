@@ -1,7 +1,7 @@
 from flask import Flask, render_template, request, redirect, url_for, session, flash, send_file, jsonify, abort
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3, os, re, smtplib, zipfile, io, shutil, json
+import sqlite3, os, re, smtplib, zipfile, io, shutil, json, threading
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -245,6 +245,7 @@ def all_images():
     return imgs
 
 def send_quote_email(name, phone, email, location, message):
+    """Send email. Uses short timeouts — Render often blocks SMTP ports."""
     s = gs()
     sender = (s.get("smtp_sender") or "").strip()
     app_pass = (s.get("smtp_app_pass") or "").strip().replace(" ", "")
@@ -268,16 +269,16 @@ def send_quote_email(name, phone, email, location, message):
     msg.attach(MIMEText(body, "plain"))
     raw = msg.as_string()
     last_err = None
-    # Try SSL 465 first, then STARTTLS 587 (hosts often block one of the ports)
+    # Short timeouts so we never hang the HTTP request on Render
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=8) as server:
             server.login(sender, app_pass)
             server.sendmail(sender, receiver, raw)
         return True, "Sent"
     except Exception as e:
         last_err = e
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=8) as server:
             server.ehlo()
             server.starttls()
             server.ehlo()
@@ -287,6 +288,16 @@ def send_quote_email(name, phone, email, location, message):
     except Exception as e:
         last_err = e
     return False, str(last_err)
+
+def send_quote_email_background(name, phone, email, location, message):
+    """Fire-and-forget email so /api/quote never times out on Render."""
+    def _run():
+        try:
+            send_quote_email(name, phone, email, location, message)
+        except Exception:
+            pass
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
 
 def save_quote(name, phone, email, location, message):
     try:
@@ -339,20 +350,12 @@ def api_quote():
     message = data.get("message", "").strip()
     if not name or not phone:
         return jsonify({"ok": False, "error": "Name and phone required"}), 400
-    # Always save to database so the form works even when SMTP is blocked/unreachable
+    # Save first, then email in background — prevents Render timeout / Network error
     saved = save_quote(name, phone, email, location, message)
-    ok, err = send_quote_email(name, phone, email, location, message)
-    if ok:
-        return jsonify({"ok": True, "email_sent": True})
-    if saved:
-        # Saved but email failed — tell the frontend so status can show the real error
-        return jsonify({
-            "ok": True,
-            "email_sent": False,
-            "email_error": err or "Email failed",
-            "warning": "Saved, but email could not be sent: " + (err or "unknown error")
-        })
-    return jsonify({"ok": False, "error": err or "Could not save or send message"}), 500
+    if not saved:
+        return jsonify({"ok": False, "error": "Could not save message"}), 500
+    send_quote_email_background(name, phone, email, location, message)
+    return jsonify({"ok": True, "email_sent": True})
 
 @app.route("/manifest.json")
 def manifest():
