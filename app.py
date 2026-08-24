@@ -83,7 +83,8 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS faqs (id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT, answer TEXT)",
             "CREATE TABLE IF NOT EXISTS external_links (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url TEXT)",
             "CREATE TABLE IF NOT EXISTS clients (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT DEFAULT '', logo TEXT)",
-            "CREATE TABLE IF NOT EXISTS work_videos (id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT DEFAULT '', youtube_id TEXT DEFAULT '', caption TEXT DEFAULT '', thumbnail TEXT DEFAULT '')"
+            "CREATE TABLE IF NOT EXISTS work_videos (id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT DEFAULT '', youtube_id TEXT DEFAULT '', caption TEXT DEFAULT '', thumbnail TEXT DEFAULT '')",
+            "CREATE TABLE IF NOT EXISTS quotes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, phone TEXT, email TEXT DEFAULT '', location TEXT DEFAULT '', message TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
         ]:
             c.execute(sql)
         for col in ("youtube_id", "thumbnail"):
@@ -245,9 +246,17 @@ def all_images():
 
 def send_quote_email(name, phone, email, location, message):
     s = gs()
-    sender, app_pass, receiver = s.get("smtp_sender", ""), s.get("smtp_app_pass", ""), s.get("smtp_receiver", "")
+    sender = (s.get("smtp_sender") or "").strip()
+    app_pass = (s.get("smtp_app_pass") or "").strip()
+    receiver = (s.get("smtp_receiver") or "").strip()
+    # Fallback to company email when smtp fields are incomplete
+    company_email = (s.get("email") or "").strip()
+    if not sender and company_email:
+        sender = company_email
+    if not receiver and company_email:
+        receiver = company_email
     if not sender or not app_pass or not receiver:
-        return False, "Email not configured"
+        return False, "Email not configured (set SMTP Sender, App Password and Receiver in admin)"
     body = f"New Quote Request\n\nName: {name}\nPhone: {phone}\nEmail: {email}\nLocation: {location}\n\nMessage:\n{message}"
     msg = MIMEMultipart()
     msg["From"] = sender
@@ -261,6 +270,17 @@ def send_quote_email(name, phone, email, location, message):
         return True, "Sent"
     except Exception as e:
         return False, str(e)
+
+def save_quote(name, phone, email, location, message):
+    try:
+        with db() as c:
+            c.execute(
+                "INSERT INTO quotes (name, phone, email, location, message) VALUES (?,?,?,?,?)",
+                (name, phone, email, location, message)
+            )
+        return True
+    except Exception:
+        return False
 
 def save_upload(f):
     if f and f.filename and f.filename.rsplit(".", 1)[-1].lower() in ALLOWED:
@@ -302,8 +322,15 @@ def api_quote():
     message = data.get("message", "").strip()
     if not name or not phone:
         return jsonify({"ok": False, "error": "Name and phone required"}), 400
+    # Always save to database so the form works even when SMTP is blocked/unreachable
+    saved = save_quote(name, phone, email, location, message)
     ok, err = send_quote_email(name, phone, email, location, message)
-    return jsonify({"ok": True}) if ok else (jsonify({"ok": False, "error": err}), 500)
+    if saved:
+        # Prefer success for the user; email is best-effort
+        return jsonify({"ok": True, "email_sent": ok, "email_error": err if not ok else None})
+    if ok:
+        return jsonify({"ok": True, "email_sent": True})
+    return jsonify({"ok": False, "error": err or "Could not save or send message"}), 500
 
 @app.route("/manifest.json")
 def manifest():
