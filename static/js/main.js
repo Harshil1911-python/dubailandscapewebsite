@@ -126,11 +126,26 @@ document.addEventListener("DOMContentLoaded",()=>{
     const data=Object.fromEntries(new FormData(form).entries());
     if(status){status.classList.remove("hidden");status.textContent="Sending...";status.className="text-sm text-center text-slate-500 mt-2";}
     try{
-      const r=await fetch("/api/quote",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
-      const j=await r.json();
-      if(j.ok){if(status){status.textContent="Sent!";status.className="text-sm text-center text-green-600 mt-2";}form.reset();}
-      else if(status){status.textContent=j.error||"Failed";status.className="text-sm text-center text-red-600 mt-2";}
-    }catch{if(status){status.textContent="Network error";status.className="text-sm text-center text-red-600 mt-2";}}
+      const r=await fetch("/api/quote",{
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(data),
+        signal:AbortSignal.timeout(15000)
+      });
+      let j={};
+      try{j=await r.json();}catch(_){}
+      if(r.ok && j.ok){
+        if(status){status.textContent="Sent! We will contact you soon.";status.className="text-sm text-center text-green-600 mt-2";}
+        form.reset();
+      }else if(status){
+        status.textContent=j.error||("Failed ("+r.status+")");status.className="text-sm text-center text-red-600 mt-2";
+      }
+    }catch(err){
+      if(status){
+        const msg=(err&&err.name==="TimeoutError")?"Server took too long — try again":"Network error — check connection";
+        status.textContent=msg;status.className="text-sm text-center text-red-600 mt-2";
+      }
+    }
   }
   const form=document.getElementById("quote-form"),status=document.getElementById("quote-status");
   if(form)form.onsubmit=e=>{e.preventDefault();sendQuote(form,status);};
